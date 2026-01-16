@@ -1,328 +1,333 @@
-# Layer 5 – Vault Agent with Docker Compose (Vault + Redis + Spring Boot)
+# Layer 6 – Kubernetes (Redis + Spring Boot + TLS, no Vault)
 
-This layer introduces **Vault Agent** into the architecture and demonstrates how a Spring Boot application securely connects to Redis over TLS **without the application or Redis ever talking directly to Vault**.
+This layer moves the system from Docker Compose to **Kubernetes**, while **intentionally removing Vault again**.
 
-The focus of this layer is:
+The purpose is not simplification, but **isolation of concerns**:
 
-* Understanding **why Vault Agent exists**
-* Seeing **how secrets and certificates flow** from Vault → filesystem → application
-* Running everything locally using **Docker Compose**, while keeping the setup production-realistic
+> Before introducing Vault Agent and Kubernetes auth, we must clearly understand how **TLS, storage, networking, identity, and startup ordering** work *natively* in Kubernetes.
 
----
-
-## Architecture Overview
-
-We run **four services**, each with a clear responsibility:
-
-| Service         | Responsibility                                          |
-| --------------- | ------------------------------------------------------- |
-| Vault           | Source of truth (PKI, auth, policies)                   |
-| Vault Agent     | Authenticates to Vault and materializes certs as files  |
-| Redis           | TLS server using certs written by Vault Agent           |
-| Spring Boot App | TLS client that trusts Redis via a generated truststore |
-
-**Key design rule**:
-
-> Redis and the application are completely **Vault-agnostic**. Only Vault Agent talks to Vault.
+Layer 6 establishes a **correct Kubernetes baseline**.
 
 ---
 
-## High-Level Startup Sequence
+## Goals of Layer 6
 
-⚠️ **Order matters in this layer**. Vault bootstrap is intentionally manual to build understanding.
+By the end of this layer, you should clearly understand:
 
-1. Start Vault
-2. Initialize and unseal Vault
-3. Enable PKI, create policy and AppRole
-4. Fetch `role_id` and `secret_id`
-5. Start Vault Agent
-6. Start Redis
-7. Start Spring Boot application
-
----
-
-## 1. Start Vault
-
-Vault is started **separately** from Docker Compose.
-
-Example (dev mode):
-
-```bash
-docker compose start vault
-```
-
-Set environment variable:
-
-```bash
-export VAULT_ADDR=http://localhost:8200
-```
-
-Verify:
-
-```bash
-vault status
-```
+* How Kubernetes handles **service discovery** using Services and DNS
+* How TLS works **across namespaces**
+* How to provide configuration and certificates using **ConfigMaps and Secrets**
+* Why **initContainers** are the correct replacement for Docker entrypoint scripts
+* Why Redis **must** be accessed through a Service
+* How hostname verification (SANs) behaves in real clusters
 
 ---
 
-## 2. Initialize & Unseal Vault (non-dev mode only)
+## What Layer 6 Does NOT Include
 
-If running Vault in non-dev mode:
+The following are **explicitly excluded** in this layer:
 
-```bash
-vault operator init
-vault operator unseal
-```
+* Vault
+* Vault Agent
+* AppRole
+* PKI automation
+* Certificate rotation
 
-(Dev mode skips this step.)
-
----
-
-## 3. Enable PKI and Create CA
-
-Enable PKI:
-
-```bash
-vault secrets enable -path=pki-redis pki
-```
-
-Tune max TTL:
-
-```bash
-vault secrets tune -max-lease-ttl=8760h pki-redis
-```
-
-Generate root CA:
-
-```bash
-vault write pki-redis/root/generate/internal \
-  common_name="redis-root-ca" \
-  ttl=8760h
-```
+These return in **Layer 7**, once Kubernetes mechanics are fully understood.
 
 ---
 
-## 4. Create PKI Role for Redis
+# Creating a Kubernetes Cluster using kind
 
-```bash
-vault write pki-redis/roles/redis-server \
-  allowed_domains="redis,localhost" \
-  allow_bare_domains=true \
-  allow_subdomains=true \
-  allow_ip_sans=true \
-  max_ttl="5m"
-```
+This document explains how to create a **local Kubernetes cluster using kind (Kubernetes IN Docker)**.
 
-This role controls **what certificates Vault Agent is allowed to issue**.
+The goal of this setup is to:
 
----
+* Run Kubernetes locally for learning and development
+* Match real Kubernetes behavior (Pods, Services, DNS)
+* Keep the cluster disposable and reproducible
 
-## 5. Create Vault Policy for Vault Agent
-
-Create policy file `agent-certs-policy.hcl`:
-
-```hcl
-path "pki-redis/issue/redis-server" {
-  capabilities = ["create", "update"]
-}
-
-path "pki-redis/cert/ca" {
-  capabilities = ["read"]
-}
-
-path "auth/token/lookup-self" {
-  capabilities = ["read"]
-}
-```
-
-Apply policy:
-
-```bash
-vault policy write agent-policy ./vault/agent/policy/agent-certs-policy.hcl
-```
+This cluster will be used as the foundation for later layers involving Redis, Spring Boot, Vault, and security.
 
 ---
 
-## 6. Create AppRole
+## What is kind?
 
-```bash
-vault auth enable approle
-```
+**kind** stands for **Kubernetes IN Docker**.
 
-```bash
-vault write auth/approle/role/redis-agent \
-  policies="agent-policy" \
-  token_ttl=10m \
-  token_max_ttl=30m \
-  secret_id_num_uses=0 \
-  secret_id_ttl=1h
-```
+It runs:
 
----
+* Kubernetes control plane
+* Worker nodes
+* Networking
 
-## 7. Fetch role_id and secret_id
+inside Docker containers.
 
-```bash
-vault read auth/approle/role/redis-agent/role-id
-```
+This makes it:
 
-```bash
-vault write -f auth/approle/role/redis-agent/secret-id
-```
+* Fast to start
+* Easy to reset
+* Ideal for local experimentation
 
-Save outputs as files:
-
-```text
-echo <ROLE_ID> ./vault/agent/auth/role_id
-echo <SECRET_ID> ./vault/agent/auth/secret_id
-```
-
-⚠️ secret_id will be deleted once vault-agent starts
-
-⚠️ These files must **not** be committed to source control.
+kind is **not** intended for production.
 
 ---
 
-## 8. Start Vault Agent
+## Prerequisites
 
-Vault Agent is started via Docker Compose. 
+Before proceeding, ensure the following are installed:
 
-Vault agent config file `vault-agent.hcl`
+* Docker (running)
+* kubectl
+* kind
 
-```text
-vault {
-  address = "http://vault:8200"
-}
-
-auto_auth {
-  method "approle" {
-    mount_path = "auth/approle"
-    config = {
-      role_id_file_path   = "/vault/agent/auth/role_id"
-      secret_id_file_path = "/vault/agent/auth/secret_id"
-    }
-  }
-
-  sink "file" {
-    config = {
-      path = "/vault/agent/auth/token"
-    }
-  }
-}
-
-template {
-  source      = "/vault/agent/templates/hello.tpl"
-  destination = "/home/vault/hello.txt"
-}
-
-template {
-    source      = "/vault/agent/templates/ca.tpl"
-    destination = "/home/vault/ca.crt"
-}
-
-template {
-  source = "/vault/agent/templates/redis.tpl"
-  destination = "/home/vault/null"
-}
-```
-
-
-It will:
-
-* Authenticate using AppRole
-* Fetch CA certificate
-* Issue Redis certificate + private key
-* Write all material into `/home/vault`
+Verify versions:
 
 ```bash
-docker compose up vault-agent
+docker --version
+kubectl version --client
+kind version
 ```
+---
 
-Verify:
+## Creating a Basic kind Cluster
+
+Create a cluster with default settings:
 
 ```bash
-docker exec -it vault-agent sh
-ls -l home/vault
+kind create cluster --config kind/kind-config.yaml
+```
+---
+
+## Deleting the Cluster
+
+To delete the cluster completely:
+
+```bash
+kind delete cluster --name secure-redis
 ```
 
-Expected:
+This removes:
 
-* `ca.crt`
-* `redis.crt`
-* `redis.key`
+* All nodes
+* All workloads
+* All cluster state
+
+Your Docker host is left clean.
 
 ---
 
-## 9. Start Redis
 
-Redis uses TLS and reads certs from the shared volume:
+## Namespace Layout
 
-```bash
-docker compose up redis
+We deliberately separate responsibilities using namespaces.
+
+| Namespace      | Purpose                  |
+| -------------- | ------------------------ |
+| `vault-system` | Vault (introduced later) |
+| `redis-system` | Redis datastore          |
+| `app-system`   | Spring Boot application  |
+
+Namespaces are created **declaratively** using manifests.
+
+---
+
+## High-Level Architecture
+
+```
+app-system
+  └── Spring Boot Pod
+       ├── initContainer (truststore generation)
+       └── main container (app)
+
+redis-system
+  └── Redis Pod (TLS enabled)
+       └── redis.conf + certs
+
+vault-system
+  └── (empty in Layer 6)
 ```
 
-Redis **never talks to Vault**.
+All communication happens **inside the cluster** using Kubernetes Services.
 
 ---
 
-## 10. Start Spring Boot Application
+## Redis Configuration
 
-The application startup script:
+### Redis TLS Configuration
 
-* Waits for `ca.crt`
-* Generates a JKS truststore using `keytool`
-* Starts the JVM
+Redis is configured using a **config file**, not command-line arguments.
 
-```bash
-docker compose up app
+This is provided via a `ConfigMap`:
+
+* `redis.conf`
+* TLS enabled
+* Plain TCP disabled
+
+Certificates are provided via a **Secret** mounted as files.
+
+```sh
+kubectl create secret generic redis-certs -n redis-system --from-file=redis/certs/root/ca.crt --from-file=redis/certs/redis/redis.key --from-file=redis/certs/redis/redis.crt
 ```
 
-Spring Boot connects to Redis using TLS with the generated truststore.
+Redis never talks to Vault and never generates certificates.
 
 ---
 
-## Important Design Notes
+## Redis Service (Critical)
 
-### Why Vault Agent Exists
+Redis **must** be exposed via a Service.
 
-* Removes Vault SDK from applications
-* Eliminates secret handling in code
-* Enables short-lived certs and rotation
+Why?
 
-### Why AppRole Is Manual Here
+* Pod IPs are ephemeral
+* DNS resolution requires Services
+* Cross-namespace access requires Services
 
-* Docker Compose has no identity system
-* AppRole provides a generic bootstrap mechanism
-* This disappears in Kubernetes (Layer 6)
+The application connects to Redis using:
 
-### Why Startup Order Matters
-
-* Vault must be ready before Vault Agent
-* Vault Agent must write certs before Redis
-* Truststore must exist before JVM starts
+```
+redis.redis-system.svc.cluster.local
+```
+TLS is **end-to-end**. The Service does not terminate or inspect traffic.
 
 ---
 
-## What This Layer Demonstrates
+## Certificate Subject Alternative Names (SANs)
 
-✔ End-to-end TLS using Vault PKI
-✔ No secrets in application code
-✔ Vault Agent as a sidecar process
-✔ Runtime truststore generation
-✔ Production-grade separation of concerns
+Redis certificates **must include the exact DNS name used by the client**.
+
+For Redis accessed via Service, the certificate should include at least:
+
+```
+DNS:redis
+DNS:redis.redis-system
+DNS:redis.redis-system.svc
+DNS:redis.redis-system.svc.cluster.local
+```
+
+Java performs **strict hostname verification** and ignores the Common Name (CN).
+
+If SANs do not match exactly, the connection will fail.
+
+---
+
+## Spring Boot Truststore Generation
+
+Instead of Docker entrypoint scripts, Kubernetes uses an **initContainer**.
+
+### Init Container Responsibilities
+
+* Read `ca.crt` from a Secret
+* Generate a JKS truststore using `keytool`
+* Write it to a shared `emptyDir` volume
+
+```sh
+kubectl create secret generic redis-ca -n app-system --from-file=redis/certs/root/ca.crt
+```
+
+### Main Container Responsibilities
+
+* Consume the truststore
+* Start the JVM
+* Connect to Redis using TLS
+
+This guarantees:
+
+* Correct startup ordering
+* No race conditions
+* Clean separation of responsibilities
+
+---
+
+## Volumes Used
+
+| Volume       | Type      | Purpose              |
+| ------------ | --------- | -------------------- |
+| Redis certs  | Secret    | TLS material         |
+| Redis config | ConfigMap | redis.conf           |
+| App CA cert  | Secret    | Trust anchor         |
+| Truststore   | emptyDir  | Generated at runtime |
+
+---
+
+## Why Init Containers Matter
+
+Init containers:
+
+* Always run before the app container
+* Block startup until complete
+* Fail the Pod if something is wrong
+
+They are the **correct Kubernetes-native replacement** for:
+
+* Docker entrypoint scripts
+* Sleep loops
+* Startup hacks
+
+---
+
+## Network Policy (Optional in Layer 6)
+
+Kind clusters use `kindnet`, which does **not enforce NetworkPolicy**.
+
+NetworkPolicies may exist but will not be enforced unless a real CNI (Calico/Cilium) is installed.
+
+Network isolation becomes relevant in **Layer 7+**.
+
+---
+
+## What You Should Validate in This Layer
+
+You should explicitly confirm:
+
+* Redis starts with TLS enabled
+* Redis is reachable via Service DNS
+* Application truststore is generated before startup
+* Application connects to Redis successfully
+* TLS hostname verification works
+
+---
+
+## Why Vault Is Removed in This Layer
+
+Vault introduces:
+
+* Identity
+* Auth
+* Policy
+* Agent sidecars
+
+Without understanding Kubernetes fundamentals first, failures become impossible to reason about.
+
+Layer 6 ensures:
+
+> When Vault returns in Layer 7, **every failure will be attributable to Vault—not Kubernetes mechanics**.
 
 ---
 
 ## What Comes Next
 
-* Layer 6: Kubernetes (Vault Agent injection)
-* Layer 7: Vault Kubernetes auth
-* Layer 8: Certificate rotation strategies
-* Layer 9: mTLS
-* Layer 10: Service mesh integration
+**Layer 7 – Vault Agent with Kubernetes Auth** will:
+
+* Replace Secrets with Vault Agent
+* Remove AppRole entirely
+* Use ServiceAccount identity
+* Inject certificates dynamically
+* Enable safe rotation
 
 ---
 
-**Layer 5 is complete.**
+## Summary
 
-This layer is intentionally complex because it builds the mental model required for secure systems. Kubernetes will simplify mechanics — not concepts.
+Layer 6 establishes a **clean, correct Kubernetes baseline**:
+
+* Namespaces
+* Services
+* TLS
+* Init containers
+* Declarative config
+
+This layer is foundational. Do not rush it.
+
+**Layer 6 is complete.**

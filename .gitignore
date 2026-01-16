@@ -41,5 +41,10 @@ build/
 *.srl
 *.ext
 
-### Logs and databases ###
+# vault
+**/data/*
+vault/agent/secrets/*
+dev/*
+
+# Logs
 *.log

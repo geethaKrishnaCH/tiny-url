@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tiny-url-app
+  namespace: app-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tiny-url
+  template:
+    metadata:
+      labels:
+        app: tiny-url
+    spec:
+      initContainers:
+        - name: truststore-init
+          image: eclipse-temurin:17.0.17_10-jre-alpine-3.23
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              keytool -importcert -trustcacerts -noprompt \
+                -alias redis-ca \
+                -file /certs/ca.crt \
+                -keystore /truststore/redis-truststore.jks \
+                -storepass changeit
+          volumeMounts:
+            - name: ca-cert
+              mountPath: /certs
+            - name: truststore
+              mountPath: /truststore
+
+      containers:
+        - name: app
+          image: easylearnz/tiny-url-app:v1
+          env:
+            - name: REDIS_HOST
+              value: "redis.redis-system.svc.cluster.local"
+            - name: REDIS_PORT
+              value: "6379"
+            - name: REDIS_SSL_ENABLED
+              value: "true"
+            - name: REDIS_SSL_TRUST_STORE
+              value: "file:/truststore/redis-truststore.jks"
+            - name: REDIS_SSL_TRUST_STORE_PASSWORD
+              value: "changeit"
+          volumeMounts:
+            - name: truststore
+              mountPath: /truststore
+
+      volumes:
+        - name: ca-cert
+          secret:
+            secretName: redis-ca
+        - name: truststore
+          emptyDir: {}
