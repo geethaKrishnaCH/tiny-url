@@ -5,9 +5,9 @@ redis:
   host: ${REDIS_HOST:localhost}
   port: ${REDIS_PORT:6379}
   ssl:
-    enabled: true
-    trust-store: file:/app/redis-truststore.jks
-    trust-store-password: changeit
+    enabled: ${REDIS_SSL_ENABLED:true}
+    trust-store: ${REDIS_SSL_TRUST_STORE:"file:/truststore/redis-truststore.jks"}
+    trust-store-password: ${REDIS_SSL_TRUST_STORE_PASSWORD:changeit}
 
 server:
   port: 8080
